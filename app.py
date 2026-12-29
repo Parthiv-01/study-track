@@ -1,12 +1,14 @@
 """100-day study tracker. Run: streamlit run app.py"""
-from datetime import date, datetime, time, timedelta
-from pathlib import Path
+from datetime import datetime, time, timedelta
+from io import BytesIO
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
 from openpyxl.styles import Alignment, Font, PatternFill
 
-FILE = Path(__file__).with_name("study_progress.xlsx")
+IST = ZoneInfo("Asia/Kolkata")
+NAME = "study_progress.xlsx"
 DAYS = 100
 SUBJECTS = ["Physics", "Inorganic Chem", "Organic Chem", "Physical Chem",
             "Botany", "Zoology", "Maths"]
@@ -26,41 +28,39 @@ def new_plan(start):
     return pd.DataFrame(rows)
 
 
-def load():
-    df = pd.read_excel(FILE, sheet_name="Progress")
+def load(file):
+    df = pd.read_excel(file, sheet_name="Progress")
     df["Date"] = pd.to_datetime(df["Date"]).dt.date
     for s in SUBJECTS:
         df[f"{s} Task"] = df[f"{s} Task"].fillna("").astype(str)
         df[f"{s} Done"] = df[f"{s} Done"].fillna(False).astype(bool)
     df["Notes"] = df["Notes"].fillna("").astype(str)
+    assert len(df) == DAYS
     return df
 
 
-def save(df):
+def to_excel(df):
     done_cols = [f"{s} Done" for s in SUBJECTS]
     df["Progress %"] = (df[done_cols].sum(axis=1) / len(SUBJECTS) * 100).round().astype(int)
-    try:
-        with pd.ExcelWriter(FILE, engine="openpyxl") as writer:
-            df.to_excel(writer, sheet_name="Progress", index=False)
-            ws = writer.sheets["Progress"]
-            ws.freeze_panes = "D2"
-            for cell in ws[1]:
-                cell.font = Font(bold=True, color="FFFFFF")
-                cell.fill = PatternFill("solid", fgColor="1F4E5F")
-                cell.alignment = Alignment(wrap_text=True, vertical="center")
-                ws.column_dimensions[cell.column_letter].width = (
-                    30 if cell.value.endswith(("Task", "Notes")) else 14)
-            for (cell,) in ws.iter_rows(min_row=2, min_col=2, max_col=2):
-                cell.number_format = "DD-MMM-YYYY"
-            # Keep typed text as text, so "=..." never becomes a formula
-            for row in ws.iter_rows(min_row=2):
-                for cell in row:
-                    if cell.data_type == "f":
-                        cell.data_type = "s"
-        return True
-    except PermissionError:
-        st.error("Could not save. Close study_progress.xlsx in Excel, then save again.")
-        return False
+    out = BytesIO()
+    with pd.ExcelWriter(out, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name="Progress", index=False)
+        ws = writer.sheets["Progress"]
+        ws.freeze_panes = "D2"
+        for cell in ws[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="1F4E5F")
+            cell.alignment = Alignment(wrap_text=True, vertical="center")
+            ws.column_dimensions[cell.column_letter].width = (
+                30 if cell.value.endswith(("Task", "Notes")) else 14)
+        for (cell,) in ws.iter_rows(min_row=2, min_col=2, max_col=2):
+            cell.number_format = "DD-MMM-YYYY"
+        # Keep typed text as text, so "=..." never becomes a formula
+        for row in ws.iter_rows(min_row=2):
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+    return out.getvalue()
 
 
 def calendar_file(start, at):
@@ -69,7 +69,7 @@ def calendar_file(start, at):
         "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//StudyTracker//EN",
         "BEGIN:VEVENT", "UID:study-100-days@localhost",
         f"DTSTAMP:{datetime.now():%Y%m%dT%H%M%S}",
-        f"DTSTART:{first:%Y%m%dT%H%M%S}", "DURATION:PT15M",
+        f"DTSTART;TZID=Asia/Kolkata:{first:%Y%m%dT%H%M%S}", "DURATION:PT15M",
         f"RRULE:FREQ=DAILY;COUNT={DAYS}",
         "SUMMARY:Update your study tracker",
         "BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:Study reminder",
@@ -81,15 +81,26 @@ def calendar_file(start, at):
 st.set_page_config(page_title="100-day study tracker", page_icon="📚", layout="wide")
 st.title("📚 100-day study tracker")
 
-if not FILE.exists():
-    start = st.date_input("Choose the date of Day 1", date.today(), format="DD/MM/YYYY")
+today = datetime.now(IST).date()
+
+if "df" not in st.session_state:
+    up = st.file_uploader("Continue: upload your latest study sheet", type="xlsx")
+    if up:
+        try:
+            st.session_state.df = load(up)
+        except Exception:
+            st.error("This is not a tracker sheet. Upload the file you downloaded from this app.")
+            st.stop()
+        st.rerun()
+    st.subheader("First time? Start a new plan")
+    start = st.date_input("Date of Day 1", today, format="DD/MM/YYYY")
     if st.button("Create my 100-day plan", type="primary"):
-        if save(new_plan(start)):
-            st.rerun()
+        st.session_state.df = new_plan(start)
+        st.rerun()
     st.stop()
 
-df = load()
-start, today = df["Date"].iloc[0], date.today()
+df = st.session_state.df
+start = df["Date"].iloc[0]
 today_day = (today - start).days + 1
 
 with st.sidebar:
@@ -99,13 +110,18 @@ with st.sidebar:
                "add the calendar file to your phone or computer calendar.")
     st.download_button("Download calendar reminder", calendar_file(start, at),
                        "study_reminder.ics", "text/calendar")
-    st.download_button("Download Excel sheet", FILE.read_bytes(), FILE.name)
+    st.header("Your sheet")
+    st.warning("Save your day, then download before closing or refreshing this page.")
+    st.download_button("Download Excel sheet", to_excel(df), NAME, type="primary")
+    if st.button("Upload a different sheet"):
+        st.session_state.clear()
+        st.rerun()
 
 
 @st.fragment(run_every="60s")
 def reminder():
-    data = load()
-    now = datetime.now()
+    data = st.session_state.df
+    now = datetime.now(IST)
     row = data[data["Date"] == now.date()]
     if row.empty:
         return
@@ -143,14 +159,14 @@ with tab_day:
             values[f"{s} Done"] = b.checkbox("Done", bool(df.at[i, f"{s} Done"]), key=f"d{day}{s}")
         values["Notes"] = st.text_area("Notes", df.at[i, "Notes"], key=f"n{day}")
         if st.form_submit_button("Save day", type="primary"):
-            fresh = load()
             for col, val in values.items():
-                fresh.at[i, col] = val
-            if save(fresh):
-                st.session_state.saved = day
-                st.rerun()
+                df.at[i, col] = val
+            done_cols = [f"{s} Done" for s in SUBJECTS]
+            df["Progress %"] = (df[done_cols].sum(axis=1) / len(SUBJECTS) * 100).round().astype(int)
+            st.session_state.saved = day
+            st.rerun()
     if st.session_state.pop("saved", None):
-        st.success("Saved to study_progress.xlsx")
+        st.success("Saved. Now download the sheet from the sidebar.")
 
 with tab_stats:
     for s in SUBJECTS:
